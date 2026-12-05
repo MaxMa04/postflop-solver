@@ -2,6 +2,9 @@ use super::*;
 use crate::sliceop::*;
 use std::mem::MaybeUninit;
 
+/// Maximum number of private hands of a player (all two-card combinations).
+const MAX_PRIVATE_HANDS: usize = 52 * 51 / 2;
+
 #[inline]
 fn min(x: f64, y: f64) -> f64 {
     if x < y {
@@ -149,8 +152,13 @@ impl PostFlopGame {
                 }
             }
         }
-        // showdown (raked; 3-pass)
+        // showdown (raked; 2-pass)
         else {
+            // all-zero reach: every counterfactual value is zero (already written)
+            if cfreach.iter().fold(0, |acc, &x| acc | x.to_bits()) == 0 {
+                return;
+            }
+
             let amount_tie = -0.5 * rake / self.num_combinations;
             let same_hand_index = &self.same_hand_index[player];
 
@@ -160,82 +168,80 @@ impl PostFlopGame {
             let opponent_strength = &hand_strength[player ^ 1];
 
             let valid_player_strength = &player_strength[1..player_strength.len() - 1];
-            let valid_opponent_strength = &opponent_strength[1..opponent_strength.len() - 1];
+            let opponent_end = opponent_strength.len() - 1;
 
-            for &StrengthItem { index, .. } in valid_opponent_strength {
-                unsafe {
-                    let cfreach_i = *cfreach.get_unchecked(index as usize);
-                    if cfreach_i != 0.0 {
-                        let (c1, c2) = *opponent_cards.get_unchecked(index as usize);
-                        let cfreach_i_f64 = cfreach_i as f64;
-                        cfreach_sum += cfreach_i_f64;
-                        *cfreach_minus.get_unchecked_mut(c1 as usize) += cfreach_i_f64;
-                        *cfreach_minus.get_unchecked_mut(c2 as usize) += cfreach_i_f64;
-                    }
-                }
-            }
-
-            if cfreach_sum == 0.0 {
-                return;
-            }
-
-            let mut cfreach_sum_win = 0.0;
-            let mut cfreach_sum_tie = 0.0;
+            // `win` accumulates the opponent hands weaker than the current strength, `tie` only
+            // the opponent hands of exactly the current strength. When the strength increases,
+            // the tie group is moved into `win` (same summation order as before) and cleared,
+            // so no 52-element arrays are copied. After the pass, `win` holds the total.
             let mut cfreach_minus_win = [0.0; 52];
             let mut cfreach_minus_tie = [0.0; 52];
+            let mut cfreach_sum_tie = 0.0;
+
+            // values without the "lose" term, which needs the total reach (known after the pass)
+            let mut partial = [MaybeUninit::<f64>::uninit(); MAX_PRIVATE_HANDS];
+            let partial = &mut partial[..valid_player_strength.len()];
 
             let mut i = 1;
             let mut j = 1;
             let mut prev_strength = 0; // strength is always > 0
 
-            for &StrengthItem { strength, index } in valid_player_strength {
+            macro_rules! add_opponent {
+                ($k:expr, $sum:ident, $minus:ident) => {{
+                    let opponent_index = opponent_strength.get_unchecked($k).index as usize;
+                    let (c1, c2) = *opponent_cards.get_unchecked(opponent_index);
+                    let cfreach_k = *cfreach.get_unchecked(opponent_index) as f64;
+                    $sum += cfreach_k;
+                    *$minus.get_unchecked_mut(c1 as usize) += cfreach_k;
+                    *$minus.get_unchecked_mut(c2 as usize) += cfreach_k;
+                }};
+            }
+
+            macro_rules! flush_tie_group {
+                () => {{
+                    while i < j {
+                        let opponent_index = opponent_strength.get_unchecked(i).index as usize;
+                        let (c1, c2) = *opponent_cards.get_unchecked(opponent_index);
+                        let cfreach_i = *cfreach.get_unchecked(opponent_index) as f64;
+                        cfreach_sum += cfreach_i;
+                        *cfreach_minus_win.get_unchecked_mut(c1 as usize) += cfreach_i;
+                        *cfreach_minus_win.get_unchecked_mut(c2 as usize) += cfreach_i;
+                        *cfreach_minus_tie.get_unchecked_mut(c1 as usize) = 0.0;
+                        *cfreach_minus_tie.get_unchecked_mut(c2 as usize) = 0.0;
+                        i += 1;
+                    }
+                }};
+            }
+
+            for (&StrengthItem { strength, index }, partial) in
+                valid_player_strength.iter().zip(partial.iter_mut())
+            {
                 unsafe {
                     if strength > prev_strength {
                         prev_strength = strength;
-
-                        if i < j {
-                            cfreach_sum_win = cfreach_sum_tie;
-                            cfreach_minus_win = cfreach_minus_tie;
-                            i = j;
-                        }
+                        flush_tie_group!();
+                        cfreach_sum_tie = 0.0;
 
                         while opponent_strength.get_unchecked(i).strength < strength {
-                            let opponent_index = opponent_strength.get_unchecked(i).index as usize;
-                            let (c1, c2) = *opponent_cards.get_unchecked(opponent_index);
-                            let cfreach_i = *cfreach.get_unchecked(opponent_index) as f64;
-                            cfreach_sum_win += cfreach_i;
-                            *cfreach_minus_win.get_unchecked_mut(c1 as usize) += cfreach_i;
-                            *cfreach_minus_win.get_unchecked_mut(c2 as usize) += cfreach_i;
+                            add_opponent!(i, cfreach_sum, cfreach_minus_win);
                             i += 1;
                         }
 
-                        if j < i {
-                            cfreach_sum_tie = cfreach_sum_win;
-                            cfreach_minus_tie = cfreach_minus_win;
-                            j = i;
-                        }
-
+                        j = i;
                         while opponent_strength.get_unchecked(j).strength == strength {
-                            let opponent_index = opponent_strength.get_unchecked(j).index as usize;
-                            let (c1, c2) = *opponent_cards.get_unchecked(opponent_index);
-                            let cfreach_j = *cfreach.get_unchecked(opponent_index) as f64;
-                            cfreach_sum_tie += cfreach_j;
-                            *cfreach_minus_tie.get_unchecked_mut(c1 as usize) += cfreach_j;
-                            *cfreach_minus_tie.get_unchecked_mut(c2 as usize) += cfreach_j;
+                            add_opponent!(j, cfreach_sum_tie, cfreach_minus_tie);
                             j += 1;
                         }
                     }
 
                     let (c1, c2) = *player_cards.get_unchecked(index as usize);
-                    let cfreach_total = cfreach_sum
-                        - cfreach_minus.get_unchecked(c1 as usize)
-                        - cfreach_minus.get_unchecked(c2 as usize);
-                    let cfreach_win = cfreach_sum_win
+                    let cfreach_win = cfreach_sum
                         - cfreach_minus_win.get_unchecked(c1 as usize)
                         - cfreach_minus_win.get_unchecked(c2 as usize);
-                    let cfreach_tie = cfreach_sum_tie
+                    let cfreach_tie_only = cfreach_sum_tie
                         - cfreach_minus_tie.get_unchecked(c1 as usize)
                         - cfreach_minus_tie.get_unchecked(c2 as usize);
+                    let cfreach_tie = cfreach_win + cfreach_tie_only;
                     let same_i = *same_hand_index.get_unchecked(index as usize);
                     let cfreach_same = if same_i == u16::MAX {
                         0.0
@@ -243,10 +249,33 @@ impl PostFlopGame {
                         *cfreach.get_unchecked(same_i as usize) as f64
                     };
 
-                    let cfvalue = amount_win * cfreach_win
-                        + amount_tie * (cfreach_tie - cfreach_win + cfreach_same)
-                        + amount_lose * (cfreach_total - cfreach_tie);
-                    *result.get_unchecked_mut(index as usize) = cfvalue as f32;
+                    partial.write(
+                        amount_win * cfreach_win
+                            + amount_tie * (cfreach_tie - cfreach_win + cfreach_same)
+                            - amount_lose * cfreach_tie,
+                    );
+                }
+            }
+
+            // complete the total reach with the remaining (stronger) opponent hands
+            unsafe {
+                flush_tie_group!();
+                while i < opponent_end {
+                    add_opponent!(i, cfreach_sum, cfreach_minus_win);
+                    i += 1;
+                }
+            }
+
+            for (&StrengthItem { index, .. }, partial) in
+                valid_player_strength.iter().zip(partial.iter())
+            {
+                unsafe {
+                    let (c1, c2) = *player_cards.get_unchecked(index as usize);
+                    let cfreach_total = cfreach_sum
+                        - cfreach_minus_win.get_unchecked(c1 as usize)
+                        - cfreach_minus_win.get_unchecked(c2 as usize);
+                    *result.get_unchecked_mut(index as usize) =
+                        (partial.assume_init() + amount_lose * cfreach_total) as f32;
                 }
             }
         }
