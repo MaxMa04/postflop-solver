@@ -109,8 +109,8 @@ pub fn check_spot(raw: &RawSpot, tree: &TreeOptions, max_memory_gb: f64) -> Spot
         json!({
             "uncompressed": mem_u,
             "compressed": mem_c,
-            "fits_uncompressed": mem_u <= limit_mb,
-            "fits_compressed": mem_c <= limit_mb,
+            "fits_uncompressed": solve::expected_peak_mb(mem_u) <= limit_mb,
+            "fits_compressed": solve::expected_peak_mb(mem_c) <= limit_mb,
         }),
     );
     fields.insert(

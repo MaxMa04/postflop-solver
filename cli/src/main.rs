@@ -100,7 +100,7 @@ struct SolveArgs {
     #[arg(long, default_value_t = 0.3, value_name = "PCT_OF_POT")]
     target_exploitability: f64,
 
-    /// Skip spots whose estimated memory exceeds this many GB.
+    /// Skip spots whose expected peak memory (estimate + 5 % + 32 MB) exceeds this many GB.
     #[arg(long, default_value_t = 8.0, value_name = "G")]
     max_memory_gb: f64,
 
@@ -135,7 +135,7 @@ struct CheckArgs {
     #[arg(long, short, value_name = "FILE")]
     out: Option<PathBuf>,
 
-    /// Memory limit used for the `fits_*` flags, in GB.
+    /// Memory limit used for the `fits_*` flags (expected peak: estimate + 5 % + 32 MB), in GB.
     #[arg(long, default_value_t = 8.0, value_name = "G")]
     max_memory_gb: f64,
 

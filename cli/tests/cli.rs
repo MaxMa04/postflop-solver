@@ -317,6 +317,21 @@ fn memory_guard_skips_large_spots() {
 }
 
 #[test]
+fn memory_guard_counts_the_overhead_over_the_estimate() {
+    // the toy estimate is far below 16 MB, but the expected peak (estimate + 5 % + 32 MB) is not
+    let spot = toy(json!([{"player": "oop", "action": "check"}]), "ip", "KhKd");
+    let (code, out) = run(&["solve", "--max-memory-gb", "0.015625"], &spot.to_string());
+    assert_eq!(code, 1);
+    assert!(f(&out[0]["memory_mb"]) < 16.0);
+    assert!(out[0]["error"].as_str().unwrap().contains("expected peak"));
+
+    let (_, out) = run(&["check", "--max-memory-gb", "0.015625"], &spot.to_string());
+    assert_eq!(out[0]["memory_mb"]["fits_uncompressed"], json!(false));
+    let (_, out) = run(&["check", "--max-memory-gb", "0.04"], &spot.to_string());
+    assert_eq!(out[0]["memory_mb"]["fits_uncompressed"], json!(true));
+}
+
+#[test]
 fn check_validates_without_solving() {
     let spots = [
         json!({"spot_id": "ok", "solver": turn_spot(json!([{"player": "oop", "action": "bet", "amount_bb": 78.19}]), "ip", "TdTh")}),
