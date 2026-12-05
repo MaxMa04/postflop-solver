@@ -116,6 +116,12 @@ struct SolveArgs {
     #[arg(long, short)]
     verbose: bool,
 
+    /// If the solved strategy never plays the hero hand along `history` (so its EV and equity are
+    /// undefined), solve again with the hand locked to hero's actions in `history`. This forces
+    /// one combo, so the opponent's strategy can shift slightly (a warning says when it is large).
+    #[arg(long)]
+    lock_hero_line: bool,
+
     #[command(flatten)]
     tree: TreeArgs,
 }
@@ -188,6 +194,7 @@ fn run(cli: Cli) -> io::Result<bool> {
                     max_memory_gb: a.max_memory_gb,
                     compress: a.compress,
                     verbose: a.verbose,
+                    lock_hero_line: a.lock_hero_line,
                 };
                 solve_spot(raw, &a.tree.options(), &opts)
             }

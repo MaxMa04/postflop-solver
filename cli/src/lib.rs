@@ -62,15 +62,29 @@ pub fn solve_spot(raw: &RawSpot, tree: &TreeOptions, opts: &SolveOptions) -> Spo
         Ok(None) => return skipped_output(&raw.spot_id),
         Err(out) => return out,
     };
-    match solve::solve_prepared(prepared, opts) {
-        Ok(fields) => SpotOutput {
-            value: with_id(&raw.spot_id, fields),
-            is_error: false,
-        },
-        Err(fields) => SpotOutput {
-            value: with_id(&raw.spot_id, fields),
-            is_error: true,
-        },
+    let started = std::time::Instant::now();
+    let mut solved = solve::solve_prepared(prepared, opts, false);
+    if solved.hero_unreached && opts.lock_hero_line {
+        if let Ok(Some(prepared)) = prepare_raw(raw, tree) {
+            let locked = solve::solve_prepared(prepared, opts, true);
+            if locked.is_error {
+                // keep the unlocked result, which still has a valid strategy
+                let reason = locked.fields["error"].as_str().unwrap_or("?").to_string();
+                let warnings = solved.fields.entry("warnings").or_insert_with(|| json!([]));
+                if let Some(list) = warnings.as_array_mut() {
+                    list.push(json!(format!("--lock-hero-line re-solve failed: {reason}")));
+                }
+            } else {
+                solved = locked;
+            }
+            // report the time of both solves
+            let seconds = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+            solved.fields.insert("seconds".into(), json!(seconds));
+        }
+    }
+    SpotOutput {
+        value: with_id(&raw.spot_id, solved.fields),
+        is_error: solved.is_error,
     }
 }
 
