@@ -1,3 +1,161 @@
+# postflop-solver + `postflop` CLI
+
+> [!NOTE]
+> This is a fork of [b-inary/postflop-solver](https://github.com/b-inary/postflop-solver), whose
+> development upstream is suspended (see below). The fork adds a command-line tool, `postflop`,
+> that solves heads-up postflop spots described in JSON, so scripts and agents can drive the
+> solver without writing Rust. The solver library itself is unchanged apart from small fixes that
+> keep it building on current stable Rust. All credit for the solver goes to Wataru Inariba; the
+> fork keeps the AGPL-3.0-or-later license.
+
+## CLI
+
+### Install
+
+```sh
+cargo install --path cli        # installs the `postflop` binary into ~/.cargo/bin
+```
+
+Requires stable Rust. It builds natively on x86-64 and on Apple Silicon (no AVX2 needed).
+
+### Usage
+
+```sh
+postflop check spots.jsonl                       # validate without solving, with memory estimates
+postflop solve spots.jsonl --out solved.jsonl    # solve every spot, one JSON result per line
+postflop solve spot.json --max-iterations 2000 --target-exploitability 0.2 --threads 8
+postflop solve big_flop.jsonl --compress --max-memory-gb 16 -v
+postflop solve --help                            # all options and the result fields
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--out FILE` | stdout | write results (JSONL) to a file |
+| `--max-iterations N` | 1000 | iteration limit per spot |
+| `--target-exploitability PCT` | 0.3 | stop at this exploitability, in % of the starting pot |
+| `--max-memory-gb G` | 8 | skip spots whose estimated memory is larger (error object, batch continues) |
+| `--compress` | off | 16-bit storage, about half the memory |
+| `--threads N` | all cores | solver threads (each spot is solved multithreaded, spots run one after another) |
+| `--lock-hero-line` | off | if the hero hand never reaches the decision node, re-solve with it locked onto `history` (see below) |
+| `--add-allin-threshold`, `--force-allin-threshold`, `--merging-threshold` | 1.5, 0.15, 0.1 | tree-building knobs of the library |
+
+The input is JSONL (one spot per line), a JSON array, or a single JSON object. Each object is a
+full spot with `spot_id` and a `solver` block, or a bare solver block. Spots with `"solver": null`
+produce `{"spot_id": ..., "skipped": "no solver block"}`. A spot that fails produces
+`{"spot_id": ..., "error": "..."}` and the batch continues. Exit code: 0 if all spots succeeded or
+were skipped, 1 if any failed, 2 on usage or I/O errors. Progress goes to stderr.
+
+### Input: the `solver` block
+
+```jsonc
+"solver": {
+  "start_street": "turn",                // flop | turn | river: the tree starts here
+  "board": "Qd2dAs8s",                   // all board cards up to start_street
+  "oop_range": "QQ+,AKs,AKo,A5s",        // PioSolver syntax, weights allowed: "AKo:0.5"
+  "ip_range": "JJ-TT,AQs+,KQs",
+  "starting_pot_bb": 45.8,               // pot at the start of start_street
+  "effective_stack_bb": 78.19,           // smaller remaining stack at the start of start_street
+  "rake_rate": 0.05,                     // 0..1
+  "rake_cap_bb": 3.0,                    // 0 = no cap
+  "bet_sizes": {                         // every street from start_street on, per player
+    "turn":  {"oop": {"bet": "50%,100%,a", "raise": "2.5x,a"}, "ip": {"bet": "50%,100%,a", "raise": "2.5x,a"}},
+    "river": {"oop": {"bet": "50%,100%,a", "raise": "2.5x,a"}, "ip": {"bet": "50%,100%,a", "raise": "2.5x,a"},
+              "donk": "50%"}             // optional (turn/river): OOP lead sizes after calling
+  },
+  "history": [                           // actions on start_street up to hero's decision
+    {"player": "oop", "action": "bet", "amount_bb": 78.19}
+  ],
+  "hero": "ip",                          // oop | ip: must be the player to act after history
+  "hero_hand": "TdTh"
+}
+```
+
+- Amounts are big blinds. Internally 1 bb = 100 chips (resolution 0.01 bb).
+- Sizes: `%` of pot, `x` times the previous bet (raises), `e` geometric, `a` all-in, `Nc` a
+  constant of N bb.
+- `history` actions: `fold`, `check`, `call`, `bet`, `raise`, `allin`. `amount_bb` is the player's
+  total on the street ("raise to"); it is required for bet and raise and optional for allin.
+- History sizes need not be in `bet_sizes`: an amount within 0.01 bb of a tree action uses that
+  action, otherwise the exact amount is inserted into the tree (reported as `inserted_sizes`). It
+  is never snapped to a different size; impossible amounts (above the stack, below a min-raise)
+  are errors.
+- `check` verifies: board length matches `start_street`, ranges parse and keep combos after board
+  removal, hero hand is not on the board and has weight > 0 in hero's range, history is legal
+  (turn order, bet vs raise, amounts vs pot and stack, stays on `start_street`), hero is the
+  player to act, and the memory estimate. Unknown keys produce warnings.
+
+### Output: one line per spot
+
+Example (from [`cli/spots/toy_river.jsonl`](cli/spots/toy_river.jsonl), formatted):
+
+```json
+{
+  "spot_id": "toy-oop-call",
+  "exploitability_pct": 0.0098,
+  "exploitability_bb": 0.001,
+  "iterations": 3150,
+  "memory_mb": 0.1,
+  "compressed": false,
+  "line": ["check", "bet 10"],
+  "node": {
+    "player": "oop", "pot_bb": 20.0, "to_call_bb": 10.0,
+    "actions": [{"name": "fold", "amount_bb": null}, {"name": "call", "amount_bb": 10.0}],
+    "reach": {"oop": 1.0, "ip": 0.6429}
+  },
+  "hero": {
+    "hand": "QdQc",
+    "strategy": {"fold": 0.4995, "call": 0.5005},
+    "ev_bb": {"fold": 0.0, "call": 0.0},
+    "ev_total_bb": 0.0,
+    "equity": 0.3333,
+    "reach": 1.0
+  },
+  "range": {
+    "combos": 6.0,
+    "strategy": {"fold": 0.4995, "call": 0.5005},
+    "ev_bb": {"fold": 0.0, "call": 0.0},
+    "ev_total_bb": 0.0,
+    "equity": 0.3333
+  },
+  "seconds": 0.002
+}
+```
+
+- `exploitability_pct` is in % of the starting pot; `memory_mb` is the library's estimate for the
+  chosen storage (the guard uses it; the process peak can be higher, e.g. 5.5 GB for a 3.1 GB
+  estimate on a large flop tree); `seconds` is wall time for the spot.
+- Strategy and EV maps are keyed by action label (`fold`, `check`, `call`, `bet 7.5`, `raise 22.5`,
+  `allin 78.19`); amounts are the player's total on the street.
+- `hero.ev_bb` is in bb relative to folding now (fold = 0): chips expected back from the pot minus
+  chips still to be invested, after rake. `ev_total_bb` is the EV of the solver's mixed strategy.
+- `hero.equity` is the showdown equity against the opponent's range at this node.
+- `node.reach` is the share of each player's start-of-street range that takes `history` in the
+  solved strategy; `hero.reach` is the same for the hero hand.
+- If the opponent never takes the line (reach 0), the node is unreachable and its strategy
+  meaningless: the spot fails with an error that says so (usually the solver prefers another bet
+  size; restrict that player's `bet_sizes` to the size actually used). A very low opponent reach
+  gives a warning.
+- If the hero hand never takes the line, its strategy at the node is still valid, but the library
+  cannot compute its EV and equity, so they are `null` with a `note`. With `--lock-hero-line` the
+  spot is solved again with the hero hand locked to hero's own actions in `history`; this forces
+  one combo, so the opponent may adapt (a warning appears when the hand is more than 5% of the
+  range at the node). `hero_line_locked_nodes` marks such results.
+- `range` aggregates the strategy, EV and equity over the whole range of the player to act,
+  weighted by how often each combo reaches the node.
+
+### Verification
+
+`cargo test --release --workspace` runs, besides unit tests for parsing, chip scaling, history
+navigation (including raises and inserted sizes) and rake:
+
+- a toy river game with a known equilibrium (polarized range vs bluff-catchers, one pot-sized bet):
+  the CLI reproduces OOP calling 50%, IP bluffing 1/3 of its betting range and the analytic EVs;
+- the spot of `examples/basic.rs`, solved through the library and through the CLI
+  ([`cli/spots/basic_example.json`](cli/spots/basic_example.json)); exploitability, EV and equity
+  agree.
+
+---
+
 # postflop-solver
 
 > [!IMPORTANT]
