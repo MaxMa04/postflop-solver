@@ -342,10 +342,10 @@ impl PostFlopGame {
         let storage_ip_bytes = (num_bytes * self.num_storage_ip) as usize;
         let storage_chance_bytes = (num_bytes * self.num_storage_chance) as usize;
 
-        self.storage1 = vec![0; storage_bytes];
-        self.storage2 = vec![0; storage_bytes];
-        self.storage_ip = vec![0; storage_ip_bytes];
-        self.storage_chance = vec![0; storage_chance_bytes];
+        self.storage1 = StorageBuffer::zeroed(storage_bytes);
+        self.storage2 = StorageBuffer::zeroed(storage_bytes);
+        self.storage_ip = StorageBuffer::zeroed(storage_ip_bytes);
+        self.storage_chance = StorageBuffer::zeroed(storage_chance_bytes);
 
         self.allocate_memory_nodes();
 
@@ -578,10 +578,10 @@ impl PostFlopGame {
     /// Clears the storage.
     #[inline]
     fn clear_storage(&mut self) {
-        self.storage1 = Vec::new();
-        self.storage2 = Vec::new();
-        self.storage_ip = Vec::new();
-        self.storage_chance = Vec::new();
+        self.storage1 = StorageBuffer::default();
+        self.storage2 = StorageBuffer::default();
+        self.storage_ip = StorageBuffer::default();
+        self.storage_chance = StorageBuffer::default();
     }
 
     /// Counts the number of nodes in the game tree.

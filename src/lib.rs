@@ -65,6 +65,7 @@ mod range;
 mod scratch;
 mod sliceop;
 mod solver;
+mod storage;
 mod utility;
 
 #[cfg(feature = "bincode")]

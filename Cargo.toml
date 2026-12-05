@@ -18,6 +18,9 @@ rayon = { version = "1.8.0", optional = true }
 regex = "1.9.6"
 zstd = { version = "0.12.4", optional = true, default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = ["bincode", "rayon"]
 bincode = ["dep:bincode", "dep:bincode_derive"]

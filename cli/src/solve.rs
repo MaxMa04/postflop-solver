@@ -54,6 +54,17 @@ pub fn memory_estimate_mb(game: &PostFlopGame) -> (f64, f64) {
     (round(u as f64 / MB, 1), round(c as f64 / MB, 1))
 }
 
+/// Process peak in MB to expect for a spot whose library estimate is `estimate_mb`; the memory
+/// guard compares this with the limit.
+///
+/// Measured with `/usr/bin/time -l` on the bench spots and a batch of 100 real spots (1 to 12
+/// threads): one spot peaks at its estimate plus about 1 % and 5 to 20 MB (process, thread
+/// buffers); in a batch, the allocator keeps up to about 5 % more cached from earlier spots
+/// (smaller blocks such as the node arena).
+pub fn expected_peak_mb(estimate_mb: f64) -> f64 {
+    round(estimate_mb * 1.05 + 32.0, 1)
+}
+
 /// Node description shared by `check` and `solve`: player, pot, amount to call and actions.
 pub fn node_json(
     player: usize,
@@ -199,9 +210,10 @@ fn solve_inner(prepared: Prepared, opts: &SolveOptions, lock: bool) -> Inner {
 
     let (mem_u, mem_c) = memory_estimate_mb(&game);
     let memory_mb = if opts.compress { mem_c } else { mem_u };
-    if memory_mb > opts.max_memory_gb * 1024.0 {
+    let peak_mb = expected_peak_mb(memory_mb);
+    if peak_mb > opts.max_memory_gb * 1024.0 {
         let mut err = error_map(format!(
-            "estimated memory {memory_mb} MB exceeds --max-memory-gb {} (compressed estimate: {mem_c} MB)",
+            "estimated memory {memory_mb} MB (expected peak {peak_mb} MB) exceeds --max-memory-gb {} (compressed estimate: {mem_c} MB)",
             opts.max_memory_gb
         ));
         err.insert("memory_mb".into(), json!(memory_mb));

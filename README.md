@@ -33,7 +33,7 @@ postflop solve --help                            # all options and the result fi
 | `--out FILE` | stdout | write results (JSONL) to a file |
 | `--max-iterations N` | 1000 | iteration limit per spot |
 | `--target-exploitability PCT` | 0.3 | stop at this exploitability, in % of the starting pot |
-| `--max-memory-gb G` | 8 | skip spots whose estimated memory is larger (error object, batch continues) |
+| `--max-memory-gb G` | 8 | skip spots whose expected peak (estimate + 5 % + 32 MB) is larger (error object, batch continues) |
 | `--compress` | off | 16-bit storage, about half the memory |
 | `--threads N` | all cores | solver threads (each spot is solved multithreaded, spots run one after another) |
 | `--lock-hero-line` | off | if the hero hand never reaches the decision node, re-solve with it locked onto `history` (see below) |
@@ -122,8 +122,9 @@ Example (from [`cli/spots/toy_river.jsonl`](cli/spots/toy_river.jsonl), formatte
 ```
 
 - `exploitability_pct` is in % of the starting pot; `memory_mb` is the library's estimate for the
-  chosen storage (the guard uses it; the process peak can be higher, e.g. 5.5 GB for a 3.1 GB
-  estimate on a large flop tree); `seconds` is wall time for the spot.
+  chosen storage; the process peaks at about 1 % and 5 to 20 MB above it for one spot, and up to
+  about 5 % above it in a batch (allocator cache of earlier spots), which the guard adds as
+  estimate + 5 % + 32 MB; `seconds` is wall time for the spot.
 - Strategy and EV maps are keyed by action label (`fold`, `check`, `call`, `bet 7.5`, `raise 22.5`,
   `allin 78.19`); amounts are the player's total on the street.
 - `hero.ev_bb` is in bb relative to folding now (fold = 0): chips expected back from the pot minus
