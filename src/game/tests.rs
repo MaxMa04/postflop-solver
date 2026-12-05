@@ -1352,6 +1352,55 @@ fn raked_showdown_matches_naive() {
                 let zeros = vec![0.0; cfreach.len()];
                 game.evaluate_internal(&mut result, &node, player, &zeros);
                 assert!(result.iter().all(|r| unsafe { r.assume_init() } == 0.0));
+
+                // fold: the payoff times the reach of the opponent hands without a shared card
+                for folded_player in 0..2u8 {
+                    let fold_node = PostFlopNode {
+                        player: PLAYER_FOLD_FLAG | folded_player,
+                        ..node
+                    };
+                    game.evaluate_internal(&mut result, &fold_node, player, &cfreach);
+                    let pot = (game.tree_config.starting_pot + 2 * amount) as f64;
+                    let rake = (pot * game.tree_config.rake_rate).min(game.tree_config.rake_cap);
+                    let payoff = if folded_player as usize == player {
+                        -0.5 * pot
+                    } else {
+                        0.5 * pot - rake
+                    } / game.num_combinations;
+                    let valid = game.hand_strength[card_pair_to_index(node.turn, node.river)]
+                        [player][1..]
+                        .iter()
+                        .map(|h| h.index)
+                        .collect::<Vec<_>>();
+                    for (h, r) in result.iter().enumerate() {
+                        if !valid.contains(&(h as u16)) {
+                            continue;
+                        }
+                        let (c1, c2) = game.private_cards[player][h];
+                        let expected: f64 = game.private_cards[player ^ 1]
+                            .iter()
+                            .zip(&cfreach)
+                            .filter(|&(&(d1, d2), _)| c1 != d1 && c1 != d2 && c2 != d1 && c2 != d2)
+                            .filter(|&(&(d1, d2), _)| {
+                                // opponent hands blocked by the board are invalid
+                                let board_cards = [
+                                    game.card_config.flop[0],
+                                    game.card_config.flop[1],
+                                    game.card_config.flop[2],
+                                    node.turn,
+                                    node.river,
+                                ];
+                                !board_cards.contains(&d1) && !board_cards.contains(&d2)
+                            })
+                            .map(|(_, &x)| payoff * x as f64)
+                            .sum();
+                        let r = unsafe { r.assume_init() } as f64;
+                        assert!(
+                            (r - expected).abs() <= 1e-6 * expected.abs().max(1e-3),
+                            "{r} vs {expected}"
+                        );
+                    }
+                }
             }
         }
     }
