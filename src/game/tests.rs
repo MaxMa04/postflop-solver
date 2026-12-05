@@ -1405,3 +1405,42 @@ fn raked_showdown_matches_naive() {
         }
     }
 }
+
+#[test]
+fn joint_exploitability_traversal_matches_separate() {
+    for compression in [false, true] {
+        let card_config = CardConfig {
+            range: [
+                "66+,A8s+,A5s-A4s,AJo+,K9s+,KQo,QTs+,JTs,96s+,85s+,75s+,64s+"
+                    .parse()
+                    .unwrap(),
+                "QQ-22,AQs-A2s,ATo+,K5s+,KJo+,Q8s+,J8s+,T7s+,96s+,86s+,75s+,64s+,53s+"
+                    .parse()
+                    .unwrap(),
+            ],
+            flop: flop_from_str("Td9d6h").unwrap(),
+            turn: card_from_str("Qc").unwrap(),
+            river: NOT_DEALT,
+        };
+        let tree_config = TreeConfig {
+            initial_state: BoardState::Turn,
+            starting_pot: 200,
+            effective_stack: 900,
+            rake_rate: 0.05,
+            rake_cap: 30.0,
+            turn_bet_sizes: [("50%", "60%").try_into().unwrap(), Default::default()],
+            river_bet_sizes: [("75%", "").try_into().unwrap(), Default::default()],
+            ..Default::default()
+        };
+        let action_tree = ActionTree::new(tree_config).unwrap();
+        let mut game = PostFlopGame::with_config(card_config, action_tree).unwrap();
+        game.allocate_memory(compression);
+        for t in 0..7 {
+            solve_step(&game, t);
+        }
+
+        let (mes_ev, current_ev) = compute_mes_and_current_ev(&game);
+        assert_eq!(mes_ev, compute_mes_ev(&game));
+        assert_eq!(current_ev, compute_current_ev(&game));
+    }
+}

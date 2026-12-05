@@ -279,13 +279,41 @@ pub fn compute_exploitability<T: Game>(game: &T) -> f32 {
         panic!("Game is not ready");
     }
 
-    let mes_ev = compute_mes_ev(game);
     if !game.is_raked() {
+        let mes_ev = compute_mes_ev(game);
         (mes_ev[0] + mes_ev[1]) * 0.5
     } else {
-        let current_ev = compute_current_ev(game);
+        let (mes_ev, current_ev) = compute_mes_and_current_ev(game);
         ((mes_ev[0] - current_ev[0]) + (mes_ev[1] - current_ev[1])) * 0.5
     }
+}
+
+/// Computes the same values as [`compute_mes_ev`] and [`compute_current_ev`] in one traversal per
+/// player.
+pub(crate) fn compute_mes_and_current_ev<T: Game>(game: &T) -> ([f32; 2], [f32; 2]) {
+    let reach = [game.initial_weights(0), game.initial_weights(1)];
+    let mut mes_ev = [0.0; 2];
+    let mut current_ev = [0.0; 2];
+
+    for player in 0..2 {
+        let num_hands = game.num_private_hands(player);
+        let mut cfvalues_best = Vec::with_capacity(num_hands);
+        let mut cfvalues_current = Vec::with_capacity(num_hands);
+        compute_best_and_current_cfv_recursive(
+            cfvalues_best.spare_capacity_mut(),
+            cfvalues_current.spare_capacity_mut(),
+            game,
+            &game.root(),
+            player,
+            reach[player ^ 1],
+        );
+        unsafe { cfvalues_best.set_len(num_hands) };
+        unsafe { cfvalues_current.set_len(num_hands) };
+        mes_ev[player] = weighted_sum(&cfvalues_best, reach[player]);
+        current_ev[player] = weighted_sum(&cfvalues_current, reach[player]);
+    }
+
+    (mes_ev, current_ev)
 }
 
 /// Computes the expected values of the current strategy of each player.
@@ -671,6 +699,172 @@ fn compute_best_cfv_recursive<T: Game>(
         // sum up the counterfactual values
         let cfv_actions = unsafe { cfv_buf.assume_init() };
         sum_slices_uninit(result, cfv_actions);
+    }
+}
+
+/// The recursive helper function for computing the counterfactual values of the best response
+/// (`result_best`, as `compute_best_cfv_recursive`) and of the current strategy (`result_current`,
+/// as `compute_cfvalue_recursive` without saving) in one traversal: both see the same opponent
+/// reach, so every terminal node is evaluated once.
+fn compute_best_and_current_cfv_recursive<T: Game>(
+    result_best: &mut [MaybeUninit<f32>],
+    result_current: &mut [MaybeUninit<f32>],
+    game: &T,
+    node: &T::Node,
+    player: usize,
+    cfreach: &[f32],
+) {
+    // terminal node
+    if node.is_terminal() {
+        game.evaluate(result_best, node, player, cfreach);
+        result_current.copy_from_slice(result_best);
+        return;
+    }
+
+    let num_actions = node.num_actions();
+    let num_hands = game.num_private_hands(player);
+
+    // simply recurse when the number of actions is one (for the player, the strategy is 1)
+    if num_actions == 1 && !node.is_chance() {
+        let child = &node.play(0);
+        compute_best_and_current_cfv_recursive(
+            result_best,
+            result_current,
+            game,
+            child,
+            player,
+            cfreach,
+        );
+        return;
+    }
+
+    // allocate memory for storing the counterfactual values
+    let mut best_buf = ScratchBuf::<f32>::new(num_actions * num_hands);
+    let mut current_buf = ScratchBuf::<f32>::new(num_actions * num_hands);
+    let best_actions = MutexLike::new(best_buf.uninit());
+    let current_actions = MutexLike::new(current_buf.uninit());
+
+    // chance node
+    if node.is_chance() {
+        // update the reach probabilities
+        let mut cfreach_updated = ScratchBuf::<f32>::new(cfreach.len());
+        mul_slice_scalar_uninit(
+            cfreach_updated.uninit(),
+            cfreach,
+            1.0 / game.chance_factor(node) as f32,
+        );
+        let cfreach_updated = unsafe { cfreach_updated.assume_init() };
+
+        // compute the counterfactual values of each action
+        for_each_child(node, |action| {
+            compute_best_and_current_cfv_recursive(
+                row_mut(&mut best_actions.lock(), action, num_hands),
+                row_mut(&mut current_actions.lock(), action, num_hands),
+                game,
+                &node.play(action),
+                player,
+                cfreach_updated,
+            )
+        });
+
+        let isomorphic_chances = game.isomorphic_chances(node);
+        let sum_chances = |result: &mut [MaybeUninit<f32>], cfv_actions: &mut [f32]| {
+            // use 64-bit floating point values
+            let mut result_f64 = ScratchBuf::<f64>::new(num_hands);
+            let result_f64 = sum_slices_f64_uninit(result_f64.uninit(), cfv_actions);
+
+            // process isomorphic chances
+            for (i, &isomorphic_index) in isomorphic_chances.iter().enumerate() {
+                let swap_list = &game.isomorphic_swap(node, i)[player];
+                let tmp = row_mut(cfv_actions, isomorphic_index as usize, num_hands);
+
+                apply_swap(tmp, swap_list);
+
+                result_f64.iter_mut().zip(&*tmp).for_each(|(r, &v)| {
+                    *r += v as f64;
+                });
+
+                apply_swap(tmp, swap_list);
+            }
+
+            result.iter_mut().zip(&*result_f64).for_each(|(r, &v)| {
+                r.write(v as f32);
+            });
+        };
+
+        sum_chances(result_best, unsafe { best_buf.assume_init_mut() });
+        sum_chances(result_current, unsafe { current_buf.assume_init_mut() });
+    }
+    // player node
+    else if node.player() == player {
+        // compute the counterfactual values of each action
+        for_each_child(node, |action| {
+            compute_best_and_current_cfv_recursive(
+                row_mut(&mut best_actions.lock(), action, num_hands),
+                row_mut(&mut current_actions.lock(), action, num_hands),
+                game,
+                &node.play(action),
+                player,
+                cfreach,
+            )
+        });
+
+        let locking = game.locking_strategy(node);
+
+        // best response: element-wise maximum (with the locked strategy, if any)
+        let best_actions = unsafe { best_buf.assume_init() };
+        if locking.is_empty() {
+            max_slices_uninit(result_best, best_actions);
+        } else {
+            max_fma_slices_uninit(result_best, best_actions, locking);
+        }
+
+        // current strategy
+        let mut strategy = if game.is_compression_enabled() {
+            normalized_strategy_compressed_scratch(node.strategy_compressed(), num_actions)
+        } else {
+            normalized_strategy_scratch(node.strategy(), num_actions)
+        };
+        apply_locking_strategy(&mut strategy, locking);
+        fma_slices_uninit(result_current, &strategy, unsafe {
+            current_buf.assume_init()
+        });
+    }
+    // opponent node
+    else {
+        // obtain the strategy
+        let mut cfreach_actions = if game.is_compression_enabled() {
+            normalized_strategy_compressed_scratch(node.strategy_compressed(), num_actions)
+        } else {
+            normalized_strategy_scratch(node.strategy(), num_actions)
+        };
+
+        // node-locking
+        let locking = game.locking_strategy(node);
+        apply_locking_strategy(&mut cfreach_actions, locking);
+
+        // update the reach probabilities
+        let row_size = cfreach.len();
+        cfreach_actions.chunks_exact_mut(row_size).for_each(|row| {
+            mul_slice(row, cfreach);
+        });
+        let cfreach_actions: &[f32] = &cfreach_actions;
+
+        // compute the counterfactual values of each action
+        for_each_child(node, |action| {
+            compute_best_and_current_cfv_recursive(
+                row_mut(&mut best_actions.lock(), action, num_hands),
+                row_mut(&mut current_actions.lock(), action, num_hands),
+                game,
+                &node.play(action),
+                player,
+                row(cfreach_actions, action, row_size),
+            );
+        });
+
+        // sum up the counterfactual values
+        sum_slices_uninit(result_best, unsafe { best_buf.assume_init() });
+        sum_slices_uninit(result_current, unsafe { current_buf.assume_init() });
     }
 }
 
