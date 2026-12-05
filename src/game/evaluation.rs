@@ -5,6 +5,21 @@ use std::mem::MaybeUninit;
 /// Maximum number of private hands of a player (all two-card combinations).
 const MAX_PRIVATE_HANDS: usize = 52 * 51 / 2;
 
+/// Returns the reach of the opponent hand identical to the player's hand (`same_i`, or `u16::MAX`
+/// when the opponent has no identical hand) without a branch.
+///
+/// # Safety
+/// `cfreach` must not be empty, and `same_i` must be `u16::MAX` or a valid index.
+#[inline]
+unsafe fn same_hand_reach(cfreach: &[f32], same_i: u16) -> f64 {
+    let reach = *cfreach.get_unchecked((same_i as usize).min(cfreach.len() - 1));
+    if same_i == u16::MAX {
+        0.0
+    } else {
+        reach as f64
+    }
+}
+
 #[inline]
 fn min(x: f64, y: f64) -> f64 {
     if x < y {
@@ -57,7 +72,12 @@ impl PostFlopGame {
                 &self.valid_indices_flop
             };
 
+            // The hands are sorted by their first card, so consecutive opponent hands mostly share
+            // `c1`: its reach is summed in a register and added to `cfreach_minus` once per run,
+            // which avoids a store-to-load dependency between consecutive iterations.
             let opponent_indices = &valid_indices[player ^ 1];
+            let mut run_card = 0;
+            let mut run_sum = 0.0;
             for &i in opponent_indices {
                 unsafe {
                     let cfreach_i = *cfreach.get_unchecked(i as usize);
@@ -65,11 +85,17 @@ impl PostFlopGame {
                         let (c1, c2) = *opponent_cards.get_unchecked(i as usize);
                         let cfreach_i_f64 = cfreach_i as f64;
                         cfreach_sum += cfreach_i_f64;
-                        *cfreach_minus.get_unchecked_mut(c1 as usize) += cfreach_i_f64;
+                        if c1 != run_card {
+                            *cfreach_minus.get_unchecked_mut(run_card as usize) += run_sum;
+                            run_card = c1;
+                            run_sum = 0.0;
+                        }
+                        run_sum += cfreach_i_f64;
                         *cfreach_minus.get_unchecked_mut(c2 as usize) += cfreach_i_f64;
                     }
                 }
             }
+            cfreach_minus[run_card as usize] += run_sum;
 
             if cfreach_sum == 0.0 {
                 return;
@@ -81,11 +107,7 @@ impl PostFlopGame {
                 unsafe {
                     let (c1, c2) = *player_cards.get_unchecked(i as usize);
                     let same_i = *same_hand_index.get_unchecked(i as usize);
-                    let cfreach_same = if same_i == u16::MAX {
-                        0.0
-                    } else {
-                        *cfreach.get_unchecked(same_i as usize) as f64
-                    };
+                    let cfreach_same = same_hand_reach(cfreach, same_i);
                     // inclusion-exclusion principle
                     let cfreach = cfreach_sum + cfreach_same
                         - *cfreach_minus.get_unchecked(c1 as usize)
@@ -190,10 +212,14 @@ impl PostFlopGame {
                 ($k:expr, $sum:ident, $minus:ident) => {{
                     let opponent_index = opponent_strength.get_unchecked($k).index as usize;
                     let (c1, c2) = *opponent_cards.get_unchecked(opponent_index);
-                    let cfreach_k = *cfreach.get_unchecked(opponent_index) as f64;
-                    $sum += cfreach_k;
-                    *$minus.get_unchecked_mut(c1 as usize) += cfreach_k;
-                    *$minus.get_unchecked_mut(c2 as usize) += cfreach_k;
+                    let cfreach_k = *cfreach.get_unchecked(opponent_index);
+                    // skipping zero reach shortens the store-to-load dependency chains
+                    if cfreach_k != 0.0 {
+                        let cfreach_k = cfreach_k as f64;
+                        $sum += cfreach_k;
+                        *$minus.get_unchecked_mut(c1 as usize) += cfreach_k;
+                        *$minus.get_unchecked_mut(c2 as usize) += cfreach_k;
+                    }
                 }};
             }
 
@@ -202,12 +228,15 @@ impl PostFlopGame {
                     while i < j {
                         let opponent_index = opponent_strength.get_unchecked(i).index as usize;
                         let (c1, c2) = *opponent_cards.get_unchecked(opponent_index);
-                        let cfreach_i = *cfreach.get_unchecked(opponent_index) as f64;
-                        cfreach_sum += cfreach_i;
-                        *cfreach_minus_win.get_unchecked_mut(c1 as usize) += cfreach_i;
-                        *cfreach_minus_win.get_unchecked_mut(c2 as usize) += cfreach_i;
-                        *cfreach_minus_tie.get_unchecked_mut(c1 as usize) = 0.0;
-                        *cfreach_minus_tie.get_unchecked_mut(c2 as usize) = 0.0;
+                        let cfreach_i = *cfreach.get_unchecked(opponent_index);
+                        if cfreach_i != 0.0 {
+                            let cfreach_i = cfreach_i as f64;
+                            cfreach_sum += cfreach_i;
+                            *cfreach_minus_win.get_unchecked_mut(c1 as usize) += cfreach_i;
+                            *cfreach_minus_win.get_unchecked_mut(c2 as usize) += cfreach_i;
+                            *cfreach_minus_tie.get_unchecked_mut(c1 as usize) = 0.0;
+                            *cfreach_minus_tie.get_unchecked_mut(c2 as usize) = 0.0;
+                        }
                         i += 1;
                     }
                 }};
@@ -243,11 +272,7 @@ impl PostFlopGame {
                         - cfreach_minus_tie.get_unchecked(c2 as usize);
                     let cfreach_tie = cfreach_win + cfreach_tie_only;
                     let same_i = *same_hand_index.get_unchecked(index as usize);
-                    let cfreach_same = if same_i == u16::MAX {
-                        0.0
-                    } else {
-                        *cfreach.get_unchecked(same_i as usize) as f64
-                    };
+                    let cfreach_same = same_hand_reach(cfreach, same_i);
 
                     partial.write(
                         amount_win * cfreach_win
