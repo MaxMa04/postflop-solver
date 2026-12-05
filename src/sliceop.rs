@@ -2,34 +2,8 @@ use crate::utility::*;
 use std::mem::MaybeUninit;
 
 #[inline]
-pub(crate) fn sub_slice(lhs: &mut [f32], rhs: &[f32]) {
-    lhs.iter_mut().zip(rhs).for_each(|(l, r)| *l -= *r);
-}
-
-#[inline]
 pub(crate) fn mul_slice(lhs: &mut [f32], rhs: &[f32]) {
     lhs.iter_mut().zip(rhs).for_each(|(l, r)| *l *= *r);
-}
-
-#[inline]
-pub(crate) fn div_slice(lhs: &mut [f32], rhs: &[f32], default: f32) {
-    lhs.iter_mut()
-        .zip(rhs)
-        .for_each(|(l, r)| *l = if is_zero(*r) { default } else { *l / *r });
-}
-
-#[inline]
-pub(crate) fn div_slice_uninit(
-    dst: &mut [MaybeUninit<f32>],
-    lhs: &[f32],
-    rhs: &[f32],
-    default: f32,
-) {
-    dst.iter_mut()
-        .zip(lhs.iter().zip(rhs))
-        .for_each(|(d, (l, r))| {
-            d.write(if is_zero(*r) { default } else { *l / *r });
-        });
 }
 
 #[inline]
@@ -52,6 +26,44 @@ pub(crate) fn sum_slices_uninit<'a>(dst: &'a mut [MaybeUninit<f32>], src: &[f32]
         });
     });
     dst
+}
+
+/// Same as `sum_slices_uninit`, but each element of `src` is mapped by `f` first.
+#[inline]
+pub(crate) fn sum_slices_map_uninit<'a, T: Copy>(
+    dst: &'a mut [MaybeUninit<f32>],
+    src: &[T],
+    f: impl Fn(T) -> f32,
+) -> &'a mut [f32] {
+    let len = dst.len();
+    dst.iter_mut().zip(src).for_each(|(d, s)| {
+        d.write(f(*s));
+    });
+    let dst = unsafe { &mut *(dst as *mut _ as *mut [f32]) };
+    src[len..].chunks_exact(len).for_each(|s| {
+        dst.iter_mut().zip(s).for_each(|(d, s)| {
+            *d += f(*s);
+        });
+    });
+    dst
+}
+
+/// Same as `div_slice_uninit`, but each element of `lhs` is mapped by `f` first.
+#[inline]
+pub(crate) fn div_slice_map_uninit<T: Copy>(
+    dst: &mut [MaybeUninit<f32>],
+    lhs: &[T],
+    rhs: &[f32],
+    default: f32,
+    f: impl Fn(T) -> f32,
+) {
+    let len = dst.len();
+    let (lhs, rhs) = (&lhs[..len], &rhs[..len]);
+    for i in 0..len {
+        // division is computed unconditionally (branch-free) so that the loop is vectorized
+        let quotient = f(lhs[i]) / rhs[i];
+        dst[i].write(if is_zero(rhs[i]) { default } else { quotient });
+    }
 }
 
 #[inline]
