@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 postflop-solver = { path = "..", default-features = false, features = ["rayon"] }
 clap = { version = "4.5", features = ["derive"] }
+mimalloc = { version = "0.1.52", default-features = false }
 rayon = "1.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

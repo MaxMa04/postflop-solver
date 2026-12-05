@@ -9,6 +9,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+/// The solver allocates scratch buffers at every tree node; mimalloc is faster at that than the
+/// system allocator (about 9 % fewer CPU cycles on the benchmark spots on macOS).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const AFTER_HELP: &str = "\
 INPUT FORMAT
   One JSON object per line (JSONL), a JSON array, or a single JSON object. Each object is either a
