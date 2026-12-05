@@ -72,6 +72,7 @@ mod mutex_like;
 mod range;
 mod sliceop;
 mod solver;
+mod storage;
 mod utility;
 
 #[cfg(feature = "bincode")]

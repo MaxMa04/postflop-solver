@@ -12,6 +12,7 @@ mod tests;
 use crate::action_tree::*;
 use crate::card::*;
 use crate::mutex_like::*;
+use crate::storage::StorageBuffer;
 use std::collections::BTreeMap;
 
 #[cfg(feature = "bincode")]
@@ -93,10 +94,10 @@ pub struct PostFlopGame {
     // `storage*` are used as a global storage and are referenced by `PostFlopNode::storage*`.
     // Methods like `PostFlopNode::strategy` define how the storage is used.
     node_arena: Vec<MutexLike<PostFlopNode>>,
-    storage1: Vec<u8>,
-    storage2: Vec<u8>,
-    storage_ip: Vec<u8>,
-    storage_chance: Vec<u8>,
+    storage1: StorageBuffer,
+    storage2: StorageBuffer,
+    storage_ip: StorageBuffer,
+    storage_chance: StorageBuffer,
     locking_strategy: BTreeMap<usize, Vec<f32>>,
 
     // result interpreter
