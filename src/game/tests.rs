@@ -1248,3 +1248,199 @@ fn solve_pio_preset_raked() {
     assert!((root_ev_oop - 95.57).abs() < 0.2);
     assert!((root_ev_ip - 66.98).abs() < 0.2);
 }
+
+/// Naive O(n^2) showdown values: each opponent hand that does not share a card with the player's
+/// hand contributes its reach times the win, lose or tie payoff.
+fn naive_showdown(
+    game: &PostFlopGame,
+    node: &PostFlopNode,
+    player: usize,
+    cfreach: &[f32],
+) -> Vec<f64> {
+    let pot = (game.tree_config.starting_pot + 2 * node.amount) as f64;
+    let rake = (pot * game.tree_config.rake_rate).min(game.tree_config.rake_cap);
+    let amount_win = (0.5 * pot - rake) / game.num_combinations;
+    let amount_lose = -0.5 * pot / game.num_combinations;
+    let amount_tie = -0.5 * rake / game.num_combinations;
+
+    let strength = &game.hand_strength[card_pair_to_index(node.turn, node.river)];
+    let valid = |p: usize| strength[p][1..strength[p].len() - 1].to_vec();
+    let mut result = vec![0.0; game.private_cards[player].len()];
+    for h in valid(player) {
+        let (c1, c2) = game.private_cards[player][h.index as usize];
+        for o in valid(player ^ 1) {
+            let (d1, d2) = game.private_cards[player ^ 1][o.index as usize];
+            if c1 == d1 || c1 == d2 || c2 == d1 || c2 == d2 {
+                continue;
+            }
+            let payoff = match h.strength.cmp(&o.strength) {
+                std::cmp::Ordering::Greater => amount_win,
+                std::cmp::Ordering::Less => amount_lose,
+                std::cmp::Ordering::Equal => amount_tie,
+            };
+            result[h.index as usize] += payoff * cfreach[o.index as usize] as f64;
+        }
+    }
+    result
+}
+
+#[test]
+fn raked_showdown_matches_naive() {
+    // boards with many ties (paired, four to a straight) and few ties
+    for (flop, turn, river) in [
+        ("QsQh7d", "7c", "2s"),
+        ("9d8c7h", "6s", "2d"),
+        ("Ah9s4c", "Kd", "2h"),
+    ] {
+        let card_config = CardConfig {
+            range: [
+                "22+,A2s+,K9s+,QTs+,JTs,ATo+,KJo+,QJo".parse().unwrap(),
+                "33+,A5s+,K7s+,Q8s+,J8s+,T8s+,97s+,86s+,AJo+,KTo+"
+                    .parse()
+                    .unwrap(),
+            ],
+            flop: flop_from_str(flop).unwrap(),
+            turn: card_from_str(turn).unwrap(),
+            river: card_from_str(river).unwrap(),
+        };
+        let tree_config = TreeConfig {
+            initial_state: BoardState::River,
+            starting_pot: 100,
+            effective_stack: 400,
+            rake_rate: 0.05,
+            rake_cap: 30.0,
+            ..Default::default()
+        };
+        let action_tree = ActionTree::new(tree_config).unwrap();
+        let game = PostFlopGame::with_config(card_config, action_tree).unwrap();
+
+        // deterministic pseudo-random reach with many exact zeros
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            if seed.is_multiple_of(3) {
+                0.0
+            } else {
+                (seed % 1000) as f32 / 1000.0
+            }
+        };
+
+        for amount in [0, 50, 400] {
+            let node = PostFlopNode {
+                player: PLAYER_TERMINAL_FLAG,
+                turn: game.card_config.turn,
+                river: game.card_config.river,
+                amount,
+                ..Default::default()
+            };
+            for player in 0..2 {
+                let cfreach: Vec<f32> = (0..game.private_cards[player ^ 1].len())
+                    .map(|_| next())
+                    .collect();
+                let mut result =
+                    vec![std::mem::MaybeUninit::<f32>::uninit(); game.private_cards[player].len()];
+                game.evaluate_internal(&mut result, &node, player, &cfreach);
+                let expected = naive_showdown(&game, &node, player, &cfreach);
+                for (r, e) in result.iter().zip(&expected) {
+                    let r = unsafe { r.assume_init() } as f64;
+                    assert!((r - e).abs() <= 1e-6 * e.abs().max(1e-3), "{r} vs {e}");
+                }
+
+                // all-zero reach gives zero values
+                let zeros = vec![0.0; cfreach.len()];
+                game.evaluate_internal(&mut result, &node, player, &zeros);
+                assert!(result.iter().all(|r| unsafe { r.assume_init() } == 0.0));
+
+                // fold: the payoff times the reach of the opponent hands without a shared card
+                for folded_player in 0..2u8 {
+                    let fold_node = PostFlopNode {
+                        player: PLAYER_FOLD_FLAG | folded_player,
+                        ..node
+                    };
+                    game.evaluate_internal(&mut result, &fold_node, player, &cfreach);
+                    let pot = (game.tree_config.starting_pot + 2 * amount) as f64;
+                    let rake = (pot * game.tree_config.rake_rate).min(game.tree_config.rake_cap);
+                    let payoff = if folded_player as usize == player {
+                        -0.5 * pot
+                    } else {
+                        0.5 * pot - rake
+                    } / game.num_combinations;
+                    let valid = game.hand_strength[card_pair_to_index(node.turn, node.river)]
+                        [player][1..]
+                        .iter()
+                        .map(|h| h.index)
+                        .collect::<Vec<_>>();
+                    for (h, r) in result.iter().enumerate() {
+                        if !valid.contains(&(h as u16)) {
+                            continue;
+                        }
+                        let (c1, c2) = game.private_cards[player][h];
+                        let expected: f64 = game.private_cards[player ^ 1]
+                            .iter()
+                            .zip(&cfreach)
+                            .filter(|&(&(d1, d2), _)| c1 != d1 && c1 != d2 && c2 != d1 && c2 != d2)
+                            .filter(|&(&(d1, d2), _)| {
+                                // opponent hands blocked by the board are invalid
+                                let board_cards = [
+                                    game.card_config.flop[0],
+                                    game.card_config.flop[1],
+                                    game.card_config.flop[2],
+                                    node.turn,
+                                    node.river,
+                                ];
+                                !board_cards.contains(&d1) && !board_cards.contains(&d2)
+                            })
+                            .map(|(_, &x)| payoff * x as f64)
+                            .sum();
+                        let r = unsafe { r.assume_init() } as f64;
+                        assert!(
+                            (r - expected).abs() <= 1e-6 * expected.abs().max(1e-3),
+                            "{r} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn joint_exploitability_traversal_matches_separate() {
+    for compression in [false, true] {
+        let card_config = CardConfig {
+            range: [
+                "66+,A8s+,A5s-A4s,AJo+,K9s+,KQo,QTs+,JTs,96s+,85s+,75s+,64s+"
+                    .parse()
+                    .unwrap(),
+                "QQ-22,AQs-A2s,ATo+,K5s+,KJo+,Q8s+,J8s+,T7s+,96s+,86s+,75s+,64s+,53s+"
+                    .parse()
+                    .unwrap(),
+            ],
+            flop: flop_from_str("Td9d6h").unwrap(),
+            turn: card_from_str("Qc").unwrap(),
+            river: NOT_DEALT,
+        };
+        let tree_config = TreeConfig {
+            initial_state: BoardState::Turn,
+            starting_pot: 200,
+            effective_stack: 900,
+            rake_rate: 0.05,
+            rake_cap: 30.0,
+            turn_bet_sizes: [("50%", "60%").try_into().unwrap(), Default::default()],
+            river_bet_sizes: [("75%", "").try_into().unwrap(), Default::default()],
+            ..Default::default()
+        };
+        let action_tree = ActionTree::new(tree_config).unwrap();
+        let mut game = PostFlopGame::with_config(card_config, action_tree).unwrap();
+        game.allocate_memory(compression);
+        for t in 0..7 {
+            solve_step(&game, t);
+        }
+
+        let (mes_ev, current_ev) = compute_mes_and_current_ev(&game);
+        assert_eq!(mes_ev, compute_mes_ev(&game));
+        assert_eq!(current_ev, compute_current_ev(&game));
+    }
+}

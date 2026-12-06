@@ -4,8 +4,7 @@ use crate::sliceop::*;
 use std::mem::{self, MaybeUninit};
 use std::ptr;
 
-#[cfg(feature = "custom-alloc")]
-use crate::alloc::*;
+use crate::scratch::*;
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -267,11 +266,10 @@ pub fn finalize<T: Game>(game: &mut T) {
     // set the game solved
     game.set_solved();
 
-    // free buffer
-    #[cfg(all(feature = "custom-alloc", feature = "rayon"))]
-    rayon::broadcast(|_| free_custom_alloc_buffer());
-    #[cfg(all(feature = "custom-alloc", not(feature = "rayon")))]
-    free_custom_alloc_buffer();
+    // free the scratch buffers of the solving threads
+    #[cfg(feature = "rayon")]
+    rayon::broadcast(|_| free_scratch());
+    free_scratch();
 }
 
 /// Computes the exploitability of the current strategy.
@@ -281,13 +279,41 @@ pub fn compute_exploitability<T: Game>(game: &T) -> f32 {
         panic!("Game is not ready");
     }
 
-    let mes_ev = compute_mes_ev(game);
     if !game.is_raked() {
+        let mes_ev = compute_mes_ev(game);
         (mes_ev[0] + mes_ev[1]) * 0.5
     } else {
-        let current_ev = compute_current_ev(game);
+        let (mes_ev, current_ev) = compute_mes_and_current_ev(game);
         ((mes_ev[0] - current_ev[0]) + (mes_ev[1] - current_ev[1])) * 0.5
     }
+}
+
+/// Computes the same values as [`compute_mes_ev`] and [`compute_current_ev`] in one traversal per
+/// player.
+pub(crate) fn compute_mes_and_current_ev<T: Game>(game: &T) -> ([f32; 2], [f32; 2]) {
+    let reach = [game.initial_weights(0), game.initial_weights(1)];
+    let mut mes_ev = [0.0; 2];
+    let mut current_ev = [0.0; 2];
+
+    for player in 0..2 {
+        let num_hands = game.num_private_hands(player);
+        let mut cfvalues_best = Vec::with_capacity(num_hands);
+        let mut cfvalues_current = Vec::with_capacity(num_hands);
+        compute_best_and_current_cfv_recursive(
+            cfvalues_best.spare_capacity_mut(),
+            cfvalues_current.spare_capacity_mut(),
+            game,
+            &game.root(),
+            player,
+            reach[player ^ 1],
+        );
+        unsafe { cfvalues_best.set_len(num_hands) };
+        unsafe { cfvalues_current.set_len(num_hands) };
+        mes_ev[player] = weighted_sum(&cfvalues_best, reach[player]);
+        current_ev[player] = weighted_sum(&cfvalues_current, reach[player]);
+    }
+
+    (mes_ev, current_ev)
 }
 
 /// Computes the expected values of the current strategy of each player.
@@ -374,48 +400,38 @@ fn compute_cfvalue_recursive<T: Game>(
     let num_hands = result.len();
 
     // allocate memory for storing the counterfactual values
-    #[cfg(feature = "custom-alloc")]
-    let cfv_actions = MutexLike::new(Vec::with_capacity_in(num_actions * num_hands, StackAlloc));
-    #[cfg(not(feature = "custom-alloc"))]
-    let cfv_actions = MutexLike::new(Vec::with_capacity(num_actions * num_hands));
+    let mut cfv_buf = ScratchBuf::<f32>::new(num_actions * num_hands);
+    let cfv_actions = MutexLike::new(cfv_buf.uninit());
 
     // chance node
     if node.is_chance() {
         // update the reach probabilities
-        #[cfg(feature = "custom-alloc")]
-        let mut cfreach_updated = Vec::with_capacity_in(cfreach.len(), StackAlloc);
-        #[cfg(not(feature = "custom-alloc"))]
-        let mut cfreach_updated = Vec::with_capacity(cfreach.len());
+        let mut cfreach_updated = ScratchBuf::<f32>::new(cfreach.len());
         mul_slice_scalar_uninit(
-            cfreach_updated.spare_capacity_mut(),
+            cfreach_updated.uninit(),
             cfreach,
             1.0 / game.chance_factor(node) as f32,
         );
-        unsafe { cfreach_updated.set_len(cfreach.len()) };
+        let cfreach_updated = unsafe { cfreach_updated.assume_init() };
 
         // compute the counterfactual values of each action
         for_each_child(node, |action| {
             compute_cfvalue_recursive(
-                row_mut(cfv_actions.lock().spare_capacity_mut(), action, num_hands),
+                row_mut(&mut cfv_actions.lock(), action, num_hands),
                 game,
                 &mut node.play(action),
                 player,
-                &cfreach_updated,
+                cfreach_updated,
                 save_cfvalues,
             );
         });
 
         // use 64-bit floating point values
-        #[cfg(feature = "custom-alloc")]
-        let mut result_f64 = Vec::with_capacity_in(num_hands, StackAlloc);
-        #[cfg(not(feature = "custom-alloc"))]
-        let mut result_f64 = Vec::with_capacity(num_hands);
+        let mut result_f64 = ScratchBuf::<f64>::new(num_hands);
 
         // sum up the counterfactual values
-        let mut cfv_actions = cfv_actions.lock();
-        unsafe { cfv_actions.set_len(num_actions * num_hands) };
-        sum_slices_f64_uninit(result_f64.spare_capacity_mut(), &cfv_actions);
-        unsafe { result_f64.set_len(num_hands) };
+        let cfv_actions = unsafe { cfv_buf.assume_init_mut() };
+        let result_f64 = sum_slices_f64_uninit(result_f64.uninit(), cfv_actions);
 
         // get information about isomorphic chances
         let isomorphic_chances = game.isomorphic_chances(node);
@@ -423,7 +439,7 @@ fn compute_cfvalue_recursive<T: Game>(
         // process isomorphic chances
         for (i, &isomorphic_index) in isomorphic_chances.iter().enumerate() {
             let swap_list = &game.isomorphic_swap(node, i)[player];
-            let tmp = row_mut(&mut cfv_actions, isomorphic_index as usize, num_hands);
+            let tmp = row_mut(cfv_actions, isomorphic_index as usize, num_hands);
 
             apply_swap(tmp, swap_list);
 
@@ -434,7 +450,7 @@ fn compute_cfvalue_recursive<T: Game>(
             apply_swap(tmp, swap_list);
         }
 
-        result.iter_mut().zip(&result_f64).for_each(|(r, &v)| {
+        result.iter_mut().zip(&*result_f64).for_each(|(r, &v)| {
             r.write(v as f32);
         });
 
@@ -454,7 +470,7 @@ fn compute_cfvalue_recursive<T: Game>(
         // compute the counterfactual values of each action
         for_each_child(node, |action| {
             compute_cfvalue_recursive(
-                row_mut(cfv_actions.lock().spare_capacity_mut(), action, num_hands),
+                row_mut(&mut cfv_actions.lock(), action, num_hands),
                 game,
                 &mut node.play(action),
                 player,
@@ -464,17 +480,10 @@ fn compute_cfvalue_recursive<T: Game>(
         });
 
         // obtain the strategy
-        #[cfg(feature = "custom-alloc")]
         let mut strategy = if game.is_compression_enabled() {
-            normalized_strategy_compressed_custom_alloc(node.strategy_compressed(), num_actions)
+            normalized_strategy_compressed_scratch(node.strategy_compressed(), num_actions)
         } else {
-            normalized_strategy_custom_alloc(node.strategy(), num_actions)
-        };
-        #[cfg(not(feature = "custom-alloc"))]
-        let mut strategy = if game.is_compression_enabled() {
-            normalized_strategy_compressed(node.strategy_compressed(), num_actions)
-        } else {
-            normalized_strategy(node.strategy(), num_actions)
+            normalized_strategy_scratch(node.strategy(), num_actions)
         };
 
         // node-locking
@@ -482,17 +491,16 @@ fn compute_cfvalue_recursive<T: Game>(
         apply_locking_strategy(&mut strategy, locking);
 
         // sum up the counterfactual values
-        let mut cfv_actions = cfv_actions.lock();
-        unsafe { cfv_actions.set_len(num_actions * num_hands) };
-        fma_slices_uninit(result, &strategy, &cfv_actions);
+        let cfv_actions = unsafe { cfv_buf.assume_init() };
+        fma_slices_uninit(result, &strategy, cfv_actions);
 
         // save the counterfactual values
         if save_cfvalues {
             if game.is_compression_enabled() {
-                let cfv_scale = encode_signed_slice(node.cfvalues_compressed_mut(), &cfv_actions);
+                let cfv_scale = encode_signed_slice(node.cfvalues_compressed_mut(), cfv_actions);
                 node.set_cfvalue_scale(cfv_scale);
             } else {
-                node.cfvalues_mut().copy_from_slice(&cfv_actions);
+                node.cfvalues_mut().copy_from_slice(cfv_actions);
             }
         }
     }
@@ -509,17 +517,10 @@ fn compute_cfvalue_recursive<T: Game>(
         );
     } else {
         // obtain the strategy
-        #[cfg(feature = "custom-alloc")]
         let mut cfreach_actions = if game.is_compression_enabled() {
-            normalized_strategy_compressed_custom_alloc(node.strategy_compressed(), num_actions)
+            normalized_strategy_compressed_scratch(node.strategy_compressed(), num_actions)
         } else {
-            normalized_strategy_custom_alloc(node.strategy(), num_actions)
-        };
-        #[cfg(not(feature = "custom-alloc"))]
-        let mut cfreach_actions = if game.is_compression_enabled() {
-            normalized_strategy_compressed(node.strategy_compressed(), num_actions)
-        } else {
-            normalized_strategy(node.strategy(), num_actions)
+            normalized_strategy_scratch(node.strategy(), num_actions)
         };
 
         // node-locking
@@ -531,23 +532,23 @@ fn compute_cfvalue_recursive<T: Game>(
         cfreach_actions.chunks_exact_mut(row_size).for_each(|row| {
             mul_slice(row, cfreach);
         });
+        let cfreach_actions: &[f32] = &cfreach_actions;
 
         // compute the counterfactual values of each action
         for_each_child(node, |action| {
             compute_cfvalue_recursive(
-                row_mut(cfv_actions.lock().spare_capacity_mut(), action, num_hands),
+                row_mut(&mut cfv_actions.lock(), action, num_hands),
                 game,
                 &mut node.play(action),
                 player,
-                row(&cfreach_actions, action, row_size),
+                row(cfreach_actions, action, row_size),
                 save_cfvalues,
             );
         });
 
         // sum up the counterfactual values
-        let mut cfv_actions = cfv_actions.lock();
-        unsafe { cfv_actions.set_len(num_actions * num_hands) };
-        sum_slices_uninit(result, &cfv_actions);
+        let cfv_actions = unsafe { cfv_buf.assume_init() };
+        sum_slices_uninit(result, cfv_actions);
     }
 
     // save the counterfactual values for IP
@@ -587,47 +588,37 @@ fn compute_best_cfv_recursive<T: Game>(
     }
 
     // allocate memory for storing the counterfactual values
-    #[cfg(feature = "custom-alloc")]
-    let cfv_actions = MutexLike::new(Vec::with_capacity_in(num_actions * num_hands, StackAlloc));
-    #[cfg(not(feature = "custom-alloc"))]
-    let cfv_actions = MutexLike::new(Vec::with_capacity(num_actions * num_hands));
+    let mut cfv_buf = ScratchBuf::<f32>::new(num_actions * num_hands);
+    let cfv_actions = MutexLike::new(cfv_buf.uninit());
 
     // chance node
     if node.is_chance() {
         // update the reach probabilities
-        #[cfg(feature = "custom-alloc")]
-        let mut cfreach_updated = Vec::with_capacity_in(cfreach.len(), StackAlloc);
-        #[cfg(not(feature = "custom-alloc"))]
-        let mut cfreach_updated = Vec::with_capacity(cfreach.len());
+        let mut cfreach_updated = ScratchBuf::<f32>::new(cfreach.len());
         mul_slice_scalar_uninit(
-            cfreach_updated.spare_capacity_mut(),
+            cfreach_updated.uninit(),
             cfreach,
             1.0 / game.chance_factor(node) as f32,
         );
-        unsafe { cfreach_updated.set_len(cfreach.len()) };
+        let cfreach_updated = unsafe { cfreach_updated.assume_init() };
 
         // compute the counterfactual values of each action
         for_each_child(node, |action| {
             compute_best_cfv_recursive(
-                row_mut(cfv_actions.lock().spare_capacity_mut(), action, num_hands),
+                row_mut(&mut cfv_actions.lock(), action, num_hands),
                 game,
                 &node.play(action),
                 player,
-                &cfreach_updated,
+                cfreach_updated,
             )
         });
 
         // use 64-bit floating point values
-        #[cfg(feature = "custom-alloc")]
-        let mut result_f64 = Vec::with_capacity_in(num_hands, StackAlloc);
-        #[cfg(not(feature = "custom-alloc"))]
-        let mut result_f64 = Vec::with_capacity(num_hands);
+        let mut result_f64 = ScratchBuf::<f64>::new(num_hands);
 
         // sum up the counterfactual values
-        let mut cfv_actions = cfv_actions.lock();
-        unsafe { cfv_actions.set_len(num_actions * num_hands) };
-        sum_slices_f64_uninit(result_f64.spare_capacity_mut(), &cfv_actions);
-        unsafe { result_f64.set_len(num_hands) };
+        let cfv_actions = unsafe { cfv_buf.assume_init_mut() };
+        let result_f64 = sum_slices_f64_uninit(result_f64.uninit(), cfv_actions);
 
         // get information about isomorphic chances
         let isomorphic_chances = game.isomorphic_chances(node);
@@ -635,7 +626,7 @@ fn compute_best_cfv_recursive<T: Game>(
         // process isomorphic chances
         for (i, &isomorphic_index) in isomorphic_chances.iter().enumerate() {
             let swap_list = &game.isomorphic_swap(node, i)[player];
-            let tmp = row_mut(&mut cfv_actions, isomorphic_index as usize, num_hands);
+            let tmp = row_mut(cfv_actions, isomorphic_index as usize, num_hands);
 
             apply_swap(tmp, swap_list);
 
@@ -646,7 +637,7 @@ fn compute_best_cfv_recursive<T: Game>(
             apply_swap(tmp, swap_list);
         }
 
-        result.iter_mut().zip(&result_f64).for_each(|(r, &v)| {
+        result.iter_mut().zip(&*result_f64).for_each(|(r, &v)| {
             r.write(v as f32);
         });
     }
@@ -655,7 +646,7 @@ fn compute_best_cfv_recursive<T: Game>(
         // compute the counterfactual values of each action
         for_each_child(node, |action| {
             compute_best_cfv_recursive(
-                row_mut(cfv_actions.lock().spare_capacity_mut(), action, num_hands),
+                row_mut(&mut cfv_actions.lock(), action, num_hands),
                 game,
                 &node.play(action),
                 player,
@@ -664,31 +655,23 @@ fn compute_best_cfv_recursive<T: Game>(
         });
 
         let locking = game.locking_strategy(node);
-        let mut cfv_actions = cfv_actions.lock();
-        unsafe { cfv_actions.set_len(num_actions * num_hands) };
+        let cfv_actions = unsafe { cfv_buf.assume_init() };
 
         if locking.is_empty() {
             // compute element-wise maximum (take the best response)
-            max_slices_uninit(result, &cfv_actions);
+            max_slices_uninit(result, cfv_actions);
         } else {
             // when the node is locked
-            max_fma_slices_uninit(result, &cfv_actions, locking);
+            max_fma_slices_uninit(result, cfv_actions, locking);
         }
     }
     // opponent node
     else {
         // obtain the strategy
-        #[cfg(feature = "custom-alloc")]
         let mut cfreach_actions = if game.is_compression_enabled() {
-            normalized_strategy_compressed_custom_alloc(node.strategy_compressed(), num_actions)
+            normalized_strategy_compressed_scratch(node.strategy_compressed(), num_actions)
         } else {
-            normalized_strategy_custom_alloc(node.strategy(), num_actions)
-        };
-        #[cfg(not(feature = "custom-alloc"))]
-        let mut cfreach_actions = if game.is_compression_enabled() {
-            normalized_strategy_compressed(node.strategy_compressed(), num_actions)
-        } else {
-            normalized_strategy(node.strategy(), num_actions)
+            normalized_strategy_scratch(node.strategy(), num_actions)
         };
 
         // node-locking
@@ -700,121 +683,238 @@ fn compute_best_cfv_recursive<T: Game>(
         cfreach_actions.chunks_exact_mut(row_size).for_each(|row| {
             mul_slice(row, cfreach);
         });
+        let cfreach_actions: &[f32] = &cfreach_actions;
 
         // compute the counterfactual values of each action
         for_each_child(node, |action| {
             compute_best_cfv_recursive(
-                row_mut(cfv_actions.lock().spare_capacity_mut(), action, num_hands),
+                row_mut(&mut cfv_actions.lock(), action, num_hands),
                 game,
                 &node.play(action),
                 player,
-                row(&cfreach_actions, action, row_size),
+                row(cfreach_actions, action, row_size),
             );
         });
 
         // sum up the counterfactual values
-        let mut cfv_actions = cfv_actions.lock();
-        unsafe { cfv_actions.set_len(num_actions * num_hands) };
-        sum_slices_uninit(result, &cfv_actions);
+        let cfv_actions = unsafe { cfv_buf.assume_init() };
+        sum_slices_uninit(result, cfv_actions);
     }
 }
 
-#[cfg(feature = "custom-alloc")]
-#[inline]
-pub(crate) fn normalized_strategy_custom_alloc(
-    strategy: &[f32],
-    num_actions: usize,
-) -> Vec<f32, StackAlloc> {
-    let mut normalized = Vec::with_capacity_in(strategy.len(), StackAlloc);
-    let uninit = normalized.spare_capacity_mut();
+/// The recursive helper function for computing the counterfactual values of the best response
+/// (`result_best`, as `compute_best_cfv_recursive`) and of the current strategy (`result_current`,
+/// as `compute_cfvalue_recursive` without saving) in one traversal: both see the same opponent
+/// reach, so every terminal node is evaluated once.
+fn compute_best_and_current_cfv_recursive<T: Game>(
+    result_best: &mut [MaybeUninit<f32>],
+    result_current: &mut [MaybeUninit<f32>],
+    game: &T,
+    node: &T::Node,
+    player: usize,
+    cfreach: &[f32],
+) {
+    // terminal node
+    if node.is_terminal() {
+        game.evaluate(result_best, node, player, cfreach);
+        result_current.copy_from_slice(result_best);
+        return;
+    }
 
-    let row_size = strategy.len() / num_actions;
-    let mut denom = Vec::with_capacity_in(row_size, StackAlloc);
-    sum_slices_uninit(denom.spare_capacity_mut(), strategy);
-    unsafe { denom.set_len(row_size) };
+    let num_actions = node.num_actions();
+    let num_hands = game.num_private_hands(player);
 
-    let default = 1.0 / num_actions as f32;
-    uninit
-        .chunks_exact_mut(row_size)
-        .zip(strategy.chunks_exact(row_size))
-        .for_each(|(n, s)| {
-            div_slice_uninit(n, s, &denom, default);
+    // simply recurse when the number of actions is one (for the player, the strategy is 1)
+    if num_actions == 1 && !node.is_chance() {
+        let child = &node.play(0);
+        compute_best_and_current_cfv_recursive(
+            result_best,
+            result_current,
+            game,
+            child,
+            player,
+            cfreach,
+        );
+        return;
+    }
+
+    // allocate memory for storing the counterfactual values
+    let mut best_buf = ScratchBuf::<f32>::new(num_actions * num_hands);
+    let mut current_buf = ScratchBuf::<f32>::new(num_actions * num_hands);
+    let best_actions = MutexLike::new(best_buf.uninit());
+    let current_actions = MutexLike::new(current_buf.uninit());
+
+    // chance node
+    if node.is_chance() {
+        // update the reach probabilities
+        let mut cfreach_updated = ScratchBuf::<f32>::new(cfreach.len());
+        mul_slice_scalar_uninit(
+            cfreach_updated.uninit(),
+            cfreach,
+            1.0 / game.chance_factor(node) as f32,
+        );
+        let cfreach_updated = unsafe { cfreach_updated.assume_init() };
+
+        // compute the counterfactual values of each action
+        for_each_child(node, |action| {
+            compute_best_and_current_cfv_recursive(
+                row_mut(&mut best_actions.lock(), action, num_hands),
+                row_mut(&mut current_actions.lock(), action, num_hands),
+                game,
+                &node.play(action),
+                player,
+                cfreach_updated,
+            )
         });
 
-    unsafe { normalized.set_len(strategy.len()) };
-    normalized
+        let isomorphic_chances = game.isomorphic_chances(node);
+        let sum_chances = |result: &mut [MaybeUninit<f32>], cfv_actions: &mut [f32]| {
+            // use 64-bit floating point values
+            let mut result_f64 = ScratchBuf::<f64>::new(num_hands);
+            let result_f64 = sum_slices_f64_uninit(result_f64.uninit(), cfv_actions);
+
+            // process isomorphic chances
+            for (i, &isomorphic_index) in isomorphic_chances.iter().enumerate() {
+                let swap_list = &game.isomorphic_swap(node, i)[player];
+                let tmp = row_mut(cfv_actions, isomorphic_index as usize, num_hands);
+
+                apply_swap(tmp, swap_list);
+
+                result_f64.iter_mut().zip(&*tmp).for_each(|(r, &v)| {
+                    *r += v as f64;
+                });
+
+                apply_swap(tmp, swap_list);
+            }
+
+            result.iter_mut().zip(&*result_f64).for_each(|(r, &v)| {
+                r.write(v as f32);
+            });
+        };
+
+        sum_chances(result_best, unsafe { best_buf.assume_init_mut() });
+        sum_chances(result_current, unsafe { current_buf.assume_init_mut() });
+    }
+    // player node
+    else if node.player() == player {
+        // compute the counterfactual values of each action
+        for_each_child(node, |action| {
+            compute_best_and_current_cfv_recursive(
+                row_mut(&mut best_actions.lock(), action, num_hands),
+                row_mut(&mut current_actions.lock(), action, num_hands),
+                game,
+                &node.play(action),
+                player,
+                cfreach,
+            )
+        });
+
+        let locking = game.locking_strategy(node);
+
+        // best response: element-wise maximum (with the locked strategy, if any)
+        let best_actions = unsafe { best_buf.assume_init() };
+        if locking.is_empty() {
+            max_slices_uninit(result_best, best_actions);
+        } else {
+            max_fma_slices_uninit(result_best, best_actions, locking);
+        }
+
+        // current strategy
+        let mut strategy = if game.is_compression_enabled() {
+            normalized_strategy_compressed_scratch(node.strategy_compressed(), num_actions)
+        } else {
+            normalized_strategy_scratch(node.strategy(), num_actions)
+        };
+        apply_locking_strategy(&mut strategy, locking);
+        fma_slices_uninit(result_current, &strategy, unsafe {
+            current_buf.assume_init()
+        });
+    }
+    // opponent node
+    else {
+        // obtain the strategy
+        let mut cfreach_actions = if game.is_compression_enabled() {
+            normalized_strategy_compressed_scratch(node.strategy_compressed(), num_actions)
+        } else {
+            normalized_strategy_scratch(node.strategy(), num_actions)
+        };
+
+        // node-locking
+        let locking = game.locking_strategy(node);
+        apply_locking_strategy(&mut cfreach_actions, locking);
+
+        // update the reach probabilities
+        let row_size = cfreach.len();
+        cfreach_actions.chunks_exact_mut(row_size).for_each(|row| {
+            mul_slice(row, cfreach);
+        });
+        let cfreach_actions: &[f32] = &cfreach_actions;
+
+        // compute the counterfactual values of each action
+        for_each_child(node, |action| {
+            compute_best_and_current_cfv_recursive(
+                row_mut(&mut best_actions.lock(), action, num_hands),
+                row_mut(&mut current_actions.lock(), action, num_hands),
+                game,
+                &node.play(action),
+                player,
+                row(cfreach_actions, action, row_size),
+            );
+        });
+
+        // sum up the counterfactual values
+        sum_slices_uninit(result_best, unsafe { best_buf.assume_init() });
+        sum_slices_uninit(result_current, unsafe { current_buf.assume_init() });
+    }
+}
+
+/// Normalizes each column (hand) of `src` over the `num_actions` rows after mapping the elements
+/// with `f`; a column summing to zero gets the uniform value `1 / num_actions`.
+#[inline]
+pub(crate) fn normalize_rows<T: Copy>(
+    src: &[T],
+    num_actions: usize,
+    f: impl Fn(T) -> f32 + Copy,
+) -> ScratchVec<f32> {
+    let row_size = src.len() / num_actions;
+    let mut normalized = ScratchBuf::new(src.len());
+
+    {
+        let mut denom = ScratchBuf::new(row_size);
+        let denom = sum_slices_map_uninit(denom.uninit(), src, f);
+
+        let default = 1.0 / num_actions as f32;
+        normalized
+            .uninit()
+            .chunks_exact_mut(row_size)
+            .zip(src.chunks_exact(row_size))
+            .for_each(|(n, s)| div_slice_map_uninit(n, s, denom, default, f));
+    }
+
+    unsafe { ScratchVec::from_init(normalized) }
+}
+
+#[inline]
+pub(crate) fn normalized_strategy_scratch(strategy: &[f32], num_actions: usize) -> ScratchVec<f32> {
+    normalize_rows(strategy, num_actions, |s| s)
+}
+
+#[inline]
+pub(crate) fn normalized_strategy_compressed_scratch(
+    strategy: &[u16],
+    num_actions: usize,
+) -> ScratchVec<f32> {
+    normalize_rows(strategy, num_actions, |s| s as f32)
 }
 
 #[inline]
 pub(crate) fn normalized_strategy(strategy: &[f32], num_actions: usize) -> Vec<f32> {
-    let mut normalized = Vec::with_capacity(strategy.len());
-    let uninit = normalized.spare_capacity_mut();
-
-    let row_size = strategy.len() / num_actions;
-    let mut denom = Vec::with_capacity(row_size);
-    sum_slices_uninit(denom.spare_capacity_mut(), strategy);
-    unsafe { denom.set_len(row_size) };
-
-    let default = 1.0 / num_actions as f32;
-    uninit
-        .chunks_exact_mut(row_size)
-        .zip(strategy.chunks_exact(row_size))
-        .for_each(|(n, s)| {
-            div_slice_uninit(n, s, &denom, default);
-        });
-
-    unsafe { normalized.set_len(strategy.len()) };
-    normalized
-}
-
-#[cfg(feature = "custom-alloc")]
-#[inline]
-pub(crate) fn normalized_strategy_compressed_custom_alloc(
-    strategy: &[u16],
-    num_actions: usize,
-) -> Vec<f32, StackAlloc> {
-    let mut normalized = Vec::with_capacity_in(strategy.len(), StackAlloc);
-    let uninit = normalized.spare_capacity_mut();
-
-    uninit.iter_mut().zip(strategy).for_each(|(n, s)| {
-        n.write(*s as f32);
-    });
-    unsafe { normalized.set_len(strategy.len()) };
-
-    let row_size = strategy.len() / num_actions;
-    let mut denom = Vec::with_capacity_in(row_size, StackAlloc);
-    sum_slices_uninit(denom.spare_capacity_mut(), &normalized);
-    unsafe { denom.set_len(row_size) };
-
-    let default = 1.0 / num_actions as f32;
-    normalized.chunks_exact_mut(row_size).for_each(|row| {
-        div_slice(row, &denom, default);
-    });
-
-    normalized
+    normalized_strategy_scratch(strategy, num_actions).to_vec()
 }
 
 #[inline]
 pub(crate) fn normalized_strategy_compressed(strategy: &[u16], num_actions: usize) -> Vec<f32> {
-    let mut normalized = Vec::with_capacity(strategy.len());
-    let uninit = normalized.spare_capacity_mut();
-
-    uninit.iter_mut().zip(strategy).for_each(|(n, s)| {
-        n.write(*s as f32);
-    });
-    unsafe { normalized.set_len(strategy.len()) };
-
-    let row_size = strategy.len() / num_actions;
-    let mut denom = Vec::with_capacity(row_size);
-    sum_slices_uninit(denom.spare_capacity_mut(), &normalized);
-    unsafe { denom.set_len(row_size) };
-
-    let default = 1.0 / num_actions as f32;
-    normalized.chunks_exact_mut(row_size).for_each(|row| {
-        div_slice(row, &denom, default);
-    });
-
-    normalized
+    normalized_strategy_compressed_scratch(strategy, num_actions).to_vec()
 }
 
 #[inline]

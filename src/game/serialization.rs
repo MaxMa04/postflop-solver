@@ -210,9 +210,10 @@ impl Decode for PostFlopGame {
         game.target_storage_mode = game.storage_mode;
         if game.storage_mode == BoardState::River && game.state >= State::MemoryAllocated {
             let num_bytes = if game.is_compression_enabled { 2 } else { 4 };
-            game.storage2 = vec![0; (num_bytes * game.num_storage) as usize];
-            game.storage_ip = vec![0; (num_bytes * game.num_storage_ip) as usize];
-            game.storage_chance = vec![0; (num_bytes * game.num_storage_chance) as usize];
+            game.storage2 = StorageBuffer::zeroed((num_bytes * game.num_storage) as usize);
+            game.storage_ip = StorageBuffer::zeroed((num_bytes * game.num_storage_ip) as usize);
+            game.storage_chance =
+                StorageBuffer::zeroed((num_bytes * game.num_storage_chance) as usize);
         }
 
         // store base pointers

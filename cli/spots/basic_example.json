@@ -1,0 +1,10 @@
+{"spot_id": "basic-rs", "solver": {
+  "start_street": "turn", "board": "Td9d6hQc",
+  "oop_range": "66+,A8s+,A5s-A4s,AJo+,K9s+,KQo,QTs+,JTs,96s+,85s+,75s+,65s,54s",
+  "ip_range": "QQ-22,AQs-A2s,ATo+,K5s+,KJo+,Q8s+,J8s+,T7s+,96s+,86s+,75s+,64s+,53s+",
+  "starting_pot_bb": 2, "effective_stack_bb": 9, "rake_rate": 0, "rake_cap_bb": 0,
+  "bet_sizes": {
+    "turn":  {"oop": {"bet": "60%, e, a", "raise": "2.5x"}, "ip": {"bet": "60%, e, a", "raise": "2.5x"}},
+    "river": {"oop": {"bet": "60%, e, a", "raise": "2.5x"}, "ip": {"bet": "60%, e, a", "raise": "2.5x"}, "donk": "50%"}
+  },
+  "history": [], "hero": "oop", "hero_hand": "5c4c"}}

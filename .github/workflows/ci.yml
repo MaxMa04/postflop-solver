@@ -1,0 +1,39 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy (CLI)
+        run: cargo clippy -p postflop-cli --no-deps --all-targets -- -D warnings
+      - name: Build
+        run: cargo build --release --workspace
+      - name: Test
+        run: cargo test --release --workspace
+      - name: Library examples
+        run: |
+          cargo run --release --example basic
+          cargo run --release --example file_io
+          cargo run --release --example node_locking
+      - name: CLI smoke test
+        run: |
+          cargo run --release -p postflop-cli -- check cli/spots/toy_river.jsonl
+          cargo run --release -p postflop-cli -- solve cli/spots/toy_river.jsonl --target-exploitability 0.01 --max-iterations 5000
+          cargo run --release -p postflop-cli -- solve cli/spots/basic_example.json --target-exploitability 0.5
